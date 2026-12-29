@@ -833,6 +833,7 @@ function sleepAbort(ms,s){
   return new Promise(function(resolve,reject){
     if(s.cancelled){reject(cancelError());return}
     var signal=s.controller?s.controller.signal:null;
+    if(signal&&signal.aborted){reject(cancelError());return}
     function onAbort(){cleanup();reject(cancelError())}
     function cleanup(){
       clearTimeout(timer);
@@ -845,7 +846,7 @@ function sleepAbort(ms,s){
 
 /* modelos disponíveis e limite de tokens de cada um; se a busca falhar, segue sem ela */
 async function fetchModelInfo(s){
-  var info={available:null,maxByModel:{}};
+  var info={available:null,maxByModel:{},supportedByModel:{}};
   var controller=("AbortController" in window)?new AbortController():null;
   s.controller=controller;
   var timer=setTimeout(function(){if(controller)controller.abort()},20000);
@@ -863,6 +864,8 @@ async function fetchModelInfo(s){
         info.available.push(m.id);
         if(m.top_provider&&typeof m.top_provider.max_completion_tokens==="number")
           info.maxByModel[m.id]=m.top_provider.max_completion_tokens;
+        if(Array.isArray(m.supported_parameters))
+          info.supportedByModel[m.id]=m.supported_parameters;
       }
     });
     return info;
@@ -888,16 +891,24 @@ function nextModel(model,info){
 
 /* uma tentativa com streaming: o texto aparece conforme chega e a conexão
    se mantém viva durante a fila */
-async function attemptChat(s,model,messages,maxTokens){
+async function attemptChat(s,model,messages,maxTokens,info){
   var controller=("AbortController" in window)?new AbortController():null;
   s.controller=controller;s.timedOut=false;s.stream="";
   if(currentId===s.id)renderMessages();
   var timer=setTimeout(function(){s.timedOut=true;if(controller)controller.abort()},12*60*1000);
+  /* raciocínio desligado: sem gastar token pensando nem receber o pensamento
+     no stream; reasoning_effort só quando o modelo declara suporte, para
+     não tomar 400 de quem não aceita o parâmetro */
+  var body={model:model,messages:messages,max_tokens:maxTokens,temperature:0.8,stream:true,
+    horde:{include_reasoning:false}};
+  var supported=(info&&info.supportedByModel&&info.supportedByModel[model])||[];
+  if(supported.indexOf("reasoning_effort")>=0||supported.indexOf("reasoning")>=0)
+    body.reasoning_effort="none";
   try{
     var r=await fetch("https://oai.aihorde.net/v1/chat/completions",{
       method:"POST",
       headers:{"Content-Type":"application/json","Authorization":"Bearer 0000000000","X-Title":"Always Free Chat"},
-      body:JSON.stringify({model:model,messages:messages,max_tokens:maxTokens,temperature:0.8,stream:true}),
+      body:JSON.stringify(body),
       signal:controller?controller.signal:undefined
     });
     var shouldRetry=(r.headers.get("x-should-retry")||"").trim().toLowerCase();
@@ -923,15 +934,19 @@ async function attemptChat(s,model,messages,maxTokens){
       }
       var choice=j&&j.choices&&j.choices[0];
       var content=choice&&choice.message?choice.message.content:"";
+      if(Array.isArray(content))
+        content=content.map(function(p){return p&&typeof p.text==="string"?p.text:""}).join("");
       return {text:typeof content==="string"?content:"",notice:(j&&j.x_horde&&j.x_horde.notice)||""};
     }
-    var reader=r.body.getReader(),decoder=new TextDecoder(),buf="",text="",notice="";
+    var reader=r.body.getReader(),decoder=new TextDecoder(),buf="",text="",notice="",streamDone=false;
     function processLine(line){
       line=line.replace(/\r$/,"");
+      /* comentários SSE (fila etc.) e linhas vazias não são conteúdo */
       if(!line||line.charAt(0)===":")return;
       if(line.indexOf("data:")!==0)return;
       var payload=line.slice(5).trim();
-      if(payload==="[DONE]")return;
+      if(payload==="[DONE]"){streamDone=true;return}
+      if(!payload)return;
       var d=null;
       try{d=JSON.parse(payload)}catch(e){return}
       if(d.error){
@@ -943,7 +958,10 @@ async function attemptChat(s,model,messages,maxTokens){
       }
       if(d.x_horde&&d.x_horde.notice)notice=String(d.x_horde.notice);
       var ch=d.choices&&d.choices[0];
-      var delta=ch&&(ch.delta||ch.message);
+      if(!ch)return;
+      /* delta vazio, chunk só de role, finish_reason e reasoning_content
+         (pensamento, nunca exibido) não geram texto visível */
+      var delta=ch.delta||ch.message;
       var piece="";
       if(delta&&typeof delta.content==="string")piece=delta.content;
       else if(delta&&Array.isArray(delta.content))
@@ -951,16 +969,19 @@ async function attemptChat(s,model,messages,maxTokens){
       else if(ch&&typeof ch.text==="string")piece=ch.text;
       if(piece){text+=piece;s.stream=text;updateStream(s.id)}
     }
-    while(true){
+    while(!streamDone){
       var chunk=await reader.read();
       if(chunk.done)break;
       buf+=decoder.decode(chunk.value,{stream:true});
       var lines=buf.split("\n");
       buf=lines.pop();
-      for(var i=0;i<lines.length;i++)processLine(lines[i]);
+      for(var i=0;i<lines.length&&!streamDone;i++)processLine(lines[i]);
     }
-    buf+=decoder.decode();
-    if(buf)processLine(buf);
+    if(streamDone){try{await reader.cancel()}catch(e){}}
+    else{
+      buf+=decoder.decode();
+      if(buf)processLine(buf);
+    }
     return {text:text,notice:notice};
   }catch(e){
     if(s.cancelled)throw cancelError();
@@ -972,20 +993,25 @@ async function attemptChat(s,model,messages,maxTokens){
 }
 
 /* sem worker no modelo escolhido: tenta o próximo da lista uma vez;
+   resposta vazia (só raciocínio, só notice ou nada): idem, uma vez;
    resposta pedindo retry: tenta de novo uma vez depois da espera indicada */
 async function runChat(s,model,messages,info){
-  var current=model,triedFallback=false,retried=false;
+  var current=model,triedFallback=false,triedEmpty=false,retried=false;
   while(true){
     try{
-      var res=await attemptChat(s,current,messages,maxTokensFor(current,info));
-      var reply=res.text||res.notice||"";
-      if(!reply){var e=new Error("empty");e.kind="empty";throw e}
+      var res=await attemptChat(s,current,messages,maxTokensFor(current,info),info);
+      var reply=res.text||"";
+      if(!reply.trim()){var e=new Error("empty");e.kind="empty";throw e}
       return reply;
     }catch(err){
       if(s.cancelled||(err&&err.kind==="cancel"))throw cancelError();
       if(err&&err.kind==="noworker"&&!triedFallback){
         var next=nextModel(current,info);
         if(next){triedFallback=true;current=next;continue}
+      }
+      if(err&&err.kind==="empty"&&!triedEmpty){
+        var nextEmpty=nextModel(current,info);
+        if(nextEmpty){triedEmpty=true;current=nextEmpty;continue}
       }
       var retryable=err&&err.kind!=="timeout"&&
         (err.shouldRetry==="true"||(err.retryAfterMs!=null&&err.shouldRetry!=="false"));
@@ -1038,7 +1064,9 @@ $("chatForm").onsubmit=function(ev){
       s.status=currentId===id?"Resposta em "+Math.floor((Date.now()-start)/1000)+"s.":"";
     }catch(err){
       s.stream="";
-      s.status=(err&&err.kind==="cancel")?(currentId===id?"Cancelado.":""):"Erro. Tenta de novo.";
+      /* aviso só na conversa de origem, e só se ela ainda estiver aberta:
+         erro nunca aparece em chat novo nem em outra conversa */
+      s.status=currentId!==id?"":((err&&err.kind==="cancel")?"Cancelado.":"Erro. Tenta de novo.");
     }finally{
       clearInterval(s.timer);s.timer=null;s.busy=false;s.controller=null;
       if(currentId===id)renderMessages();
