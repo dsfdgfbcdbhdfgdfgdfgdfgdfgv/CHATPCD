@@ -462,15 +462,18 @@ main{max-width:760px;margin:0 auto;padding:32px 20px 190px;width:100%}
 
 <script>
 "use strict";
+/* ordem por velocidade medida em 2026-12-29 (Angelic ~31s, Stheno ~42s,
+   Gemma ~10s mas o mais fraco, mini-magnum ~146s, Qwen 2-3min);
+   o padrao e o primeiro e o fallback anda para os seguintes */
 var TEXT_MODELS=[
-"koboldcpp/Qwen3.5-35B-A3B-heretic-v2",
-"koboldcpp/G4-MeroMero-26B-A4B-it-uncensored-heretic",
 "koboldcpp/Angelic_Eclipse_12B",
+"koboldcpp/L3-8B-Stheno-v3.2",
+"koboldcpp/debug-Gemma-4-E2B-it-ARA-Abliterated.i1",
+"koboldcpp/Llama-3-Lumimaid-8B-v0.1",
 "koboldcpp/Rocinante-X-12B",
 "koboldcpp/mini-magnum-12b-v1.1",
-"koboldcpp/L3-8B-Stheno-v3.2",
-"koboldcpp/Llama-3-Lumimaid-8B-v0.1",
-"koboldcpp/debug-Gemma-4-E2B-it-ARA-Abliterated.i1"
+"koboldcpp/G4-MeroMero-26B-A4B-it-uncensored-heretic",
+"koboldcpp/Qwen3.5-35B-A3B-heretic-v2"
 ];
 var IMAGE_MODELS=[
 "WAI-NSFW-illustrious-SDXL",
@@ -513,6 +516,12 @@ chats.forEach(function(c){
   if(!c.title)c.title=(c.messages[0]&&c.messages[0].content?String(c.messages[0].content).slice(0,60):"Sem título");
 });
 if(TEXT_MODELS.indexOf(prefs.textModel)<0)prefs.textModel=TEXT_MODELS[0];
+/* quem ainda estava no padrao antigo (Qwen, o mais lento) migra uma vez
+   para o padrao rapido; escolha manual posterior fica respeitada */
+if(!prefs.fastDefault){
+  prefs.fastDefault=true;
+  if(prefs.textModel==="koboldcpp/Qwen3.5-35B-A3B-heretic-v2")prefs.textModel=TEXT_MODELS[0];
+}
 if(IMAGE_MODELS.indexOf(prefs.imageModel)<0)prefs.imageModel=IMAGE_MODELS[0];
 
 function persist(){save("afc_prefs",prefs);save("afc_chats",chats);save("afc_images",images);save("afc_current",currentId)}
@@ -524,13 +533,21 @@ persist();
    nunca salvo, e a tela só mostra o da conversa aberta */
 var chatStates={};
 function stateFor(id){
-  if(!chatStates[id])chatStates[id]={id:id,status:"",stream:"",busy:false,cancelled:false,timedOut:false,controller:null,timer:null};
+  if(!chatStates[id])chatStates[id]={id:id,status:"",stream:"",busy:false,cancelled:false,timedOut:false,controller:null,timer:null,queue:null,responding:false,start:0};
   return chatStates[id];
 }
 function currentState(){return currentId?chatStates[currentId]||null:null}
 function renderStatus(){
   var s=currentState();
   $("chatStatus").textContent=s?s.status:"";
+}
+/* espera do chat: até 30s o indicador de sempre (fila/estimativa quando
+   houver dado); passou de 30s sem resposta, aviso de muitas requisições
+   com a estimativa real; resposta chegando volta ao normal */
+function updateChatStatus(s){
+  if(!s||!s.start)return;
+  s.status=waitText(s.queue,Date.now()-s.start,s.responding);
+  renderStatus();
 }
 function renderComposer(){
   var s=currentState(),busy=!!(s&&s.busy);
@@ -893,16 +910,18 @@ function nextModel(model,info){
    se mantém viva durante a fila */
 async function attemptChat(s,model,messages,maxTokens,info){
   var controller=("AbortController" in window)?new AbortController():null;
-  s.controller=controller;s.timedOut=false;s.stream="";
+  s.controller=controller;s.timedOut=false;s.stream="";s.queue=null;s.responding=false;
+  updateChatStatus(s);
   if(currentId===s.id)renderMessages();
   var timer=setTimeout(function(){s.timedOut=true;if(controller)controller.abort()},12*60*1000);
   /* raciocínio desligado: sem gastar token pensando nem receber o pensamento
-     no stream; reasoning_effort só quando o modelo declara suporte, para
-     não tomar 400 de quem não aceita o parâmetro */
+     no stream; reasoning_effort só quando supported_parameters lista
+     exatamente "reasoning_effort" (listar "reasoning" não basta: o Lumimaid
+     responde 404 "no online worker declares reasoning_effort") */
   var body={model:model,messages:messages,max_tokens:maxTokens,temperature:0.8,stream:true,
     horde:{include_reasoning:false}};
   var supported=(info&&info.supportedByModel&&info.supportedByModel[model])||[];
-  if(supported.indexOf("reasoning_effort")>=0||supported.indexOf("reasoning")>=0)
+  if(supported.indexOf("reasoning_effort")>=0)
     body.reasoning_effort="none";
   try{
     var r=await fetch("https://oai.aihorde.net/v1/chat/completions",{
@@ -941,8 +960,18 @@ async function attemptChat(s,model,messages,maxTokens,info){
     var reader=r.body.getReader(),decoder=new TextDecoder(),buf="",text="",notice="",streamDone=false;
     function processLine(line){
       line=line.replace(/\r$/,"");
-      /* comentários SSE (fila etc.) e linhas vazias não são conteúdo */
-      if(!line||line.charAt(0)===":")return;
+      if(!line)return;
+      /* comentário de keepalive traz a fila (queue_position/wait_time):
+         lê os números, nunca mostra o comentário em si */
+      if(line.charAt(0)===":"){
+        var qm=/queue_position=(\d+)/.exec(line),wm=/wait_time=(\d+(?:\.\d+)?)/.exec(line);
+        if(qm&&wm){
+          /* posição 0 = saiu da fila, mas a estimativa ainda vale pro aviso */
+          s.queue={pos:+qm[1],wait:+wm[1]};
+          updateChatStatus(s);
+        }
+        return;
+      }
       if(line.indexOf("data:")!==0)return;
       var payload=line.slice(5).trim();
       if(payload==="[DONE]"){streamDone=true;return}
@@ -967,7 +996,11 @@ async function attemptChat(s,model,messages,maxTokens,info){
       else if(delta&&Array.isArray(delta.content))
         piece=delta.content.map(function(p){return p&&typeof p.text==="string"?p.text:""}).join("");
       else if(ch&&typeof ch.text==="string")piece=ch.text;
-      if(piece){text+=piece;s.stream=text;updateStream(s.id)}
+      if(piece){
+        /* primeiro conteúdo: resposta chegando, aviso some e volta o normal */
+        if(!s.responding){s.responding=true;s.queue=null;updateChatStatus(s)}
+        text+=piece;s.stream=text;updateStream(s.id)
+      }
     }
     while(!streamDone){
       var chunk=await reader.read();
@@ -1044,10 +1077,8 @@ $("chatForm").onsubmit=function(ev){
 
   var id=c.id,s=stateFor(id),start=Date.now();
   s.busy=true;s.cancelled=false;s.timedOut=false;s.stream="";s.controller=null;
-  function tick(){
-    s.status="Gerando... "+Math.floor((Date.now()-start)/1000)+"s";
-    renderStatus();
-  }
+  s.queue=null;s.responding=false;s.start=start;
+  function tick(){updateChatStatus(s)}
   tick();s.timer=setInterval(tick,1000);
   renderComposer();
 
@@ -1081,9 +1112,57 @@ $("imgPrompt").addEventListener("keydown",function(ev){
   if(ev.key==="Enter"&&!ev.shiftKey){ev.preventDefault();$("imgForm").requestSubmit()}
 });
 
-/* imagem */
-var imgCancelled=false,imgTimer=null;
-$("btnImgCancel").onclick=function(){imgCancelled=true};
+/* imagem: com a chave anônima a fila leva dezenas de minutos, então a
+   espera vai até 60min consultando a cada 12s; o modelo escolhido vai
+   primeiro e os outros atrás, para qualquer worker livre pegar o pedido.
+   Erro só se faulted, is_possible false, submissão recusada ou 60min. */
+var imgCancelled=false,imgTimer=null,imgPollTimer=null,imgFinish=null,imgSeq=0,imgQueue=null,imgProcessing=false;
+$("btnImgCancel").onclick=function(){
+  imgCancelled=true;
+  if(imgPollTimer){clearTimeout(imgPollTimer);imgPollTimer=null}
+  if(imgFinish)imgFinish("Cancelado.");
+};
+function fmtElapsed(ms){
+  var sec=Math.floor(ms/1000);
+  if(sec<60)return sec+"s";
+  if(sec<3600)return Math.floor(sec/60)+"min "+(sec%60)+"s";
+  return Math.floor(sec/3600)+"h "+Math.floor(sec%3600/60)+"min "+(sec%60)+"s";
+}
+/* estimativa da fila: o wait_time real, sem teto — segundos abaixo de 60,
+   minutos arredondados abaixo de 1h, horas acima ("~2h", "~2h15min"),
+   mesmo que a fila passe do tempo máximo de espera */
+function fmtWait(sec){
+  sec=Math.max(0,Math.round(sec));
+  if(sec<60)return "~"+sec+"s";
+  var min=Math.round(sec/60);
+  if(min<60)return "~"+min+"min";
+  var h=Math.floor(min/60),m=min%60;
+  return "~"+h+"h"+(m?m+"min":"");
+}
+function queueText(pos,waitSec,elapsedMs){
+  return "Na fila, posição "+pos+" · estimativa "+fmtWait(waitSec)+" · "+fmtElapsed(elapsedMs);
+}
+/* mensagem de espera do chat e da imagem: até 30s (ou já respondendo/
+   processando) o indicador normal, com fila/estimativa quando houver;
+   passou de 30s sem resposta, aviso de muitas requisições com a
+   estimativa real do wait_time e o tempo decorrido contando no fim */
+function waitText(queue,elapsedMs,started){
+  if(started||elapsedMs<=30000){
+    return (!started&&queue&&queue.pos>0&&queue.wait!=null)
+      ?queueText(queue.pos,queue.wait,elapsedMs)
+      :"Gerando... "+fmtElapsed(elapsedMs);
+  }
+  var aviso="Muitas requisições no momento. ";
+  if(queue&&queue.pos>0&&queue.wait!=null)
+    aviso+="Posição "+queue.pos+" na fila, estimativa de resposta: "+fmtWait(queue.wait);
+  else if(queue&&queue.wait!=null)
+    aviso+="Estimativa de resposta: "+fmtWait(queue.wait);
+  else if(queue&&queue.pos>0)
+    aviso+="Posição "+queue.pos+" na fila, ainda aguardando resposta";
+  else
+    aviso+="Ainda aguardando resposta";
+  return aviso+" · "+fmtElapsed(elapsedMs);
+}
 
 $("imgForm").onsubmit=function(ev){
   ev.preventDefault();
@@ -1094,18 +1173,29 @@ $("imgForm").onsubmit=function(ev){
     status.textContent="Recusado.";
     return;
   }
+  if(imgFinish)return;
   var model=prefs.imageModel;
+  var modelsList=[model].concat(IMAGE_MODELS.filter(function(m){return m!==model}));
   var parts=$("imgSize").value.split("x"),w=+parts[0],h=+parts[1];
-  imgCancelled=false;
+  var seq=++imgSeq;
+  imgCancelled=false;imgQueue=null;imgProcessing=false;
   var start=Date.now();
   $("btnGen").disabled=true;$("btnImgCancel").classList.remove("hidden");
-  function tick(){status.textContent="Gerando... "+Math.floor((Date.now()-start)/1000)+"s"}
+  function tick(){
+    if(Date.now()-start>60*60*1000){done("Erro. Tenta de novo.");return}
+    status.textContent=waitText(imgQueue,Date.now()-start,imgProcessing);
+  }
   tick();imgTimer=setInterval(tick,1000);
   function done(msg){
-    clearInterval(imgTimer);
+    if(seq!==imgSeq)return;
+    imgSeq++;
+    clearInterval(imgTimer);imgQueue=null;imgProcessing=false;
+    if(imgPollTimer){clearTimeout(imgPollTimer);imgPollTimer=null}
+    imgFinish=null;
     $("btnGen").disabled=false;$("btnImgCancel").classList.add("hidden");
     if(msg)status.textContent=msg;
   }
+  imgFinish=done;
 
   fetch("https://aihorde.net/api/v2/generate/async",{
     method:"POST",
@@ -1113,7 +1203,7 @@ $("imgForm").onsubmit=function(ev){
     body:JSON.stringify({
       prompt:prompt,
       params:{width:w,height:h,steps:25,cfg_scale:7,sampler_name:"k_euler_a",n:1},
-      nsfw:true,censor_nsfw:false,models:[model],r2:true
+      nsfw:true,censor_nsfw:false,models:modelsList,r2:true
     })
   }).then(function(r){
     return r.text().then(function(t){
@@ -1123,9 +1213,11 @@ $("imgForm").onsubmit=function(ev){
       return data.id;
     });
   }).then(function(id){
+    if(seq!==imgSeq)return;
     function poll(){
+      if(seq!==imgSeq)return;
       if(imgCancelled){done("Cancelado.");return}
-      if(Date.now()-start>10*60*1000){done("Erro. Tenta de novo.");return}
+      if(Date.now()-start>60*60*1000){done("Erro. Tenta de novo.");return}
       fetch("https://aihorde.net/api/v2/generate/status/"+encodeURIComponent(id))
       .then(function(r){return r.text().then(function(t){
         var data=null;try{data=JSON.parse(t)}catch(e){}
@@ -1133,28 +1225,43 @@ $("imgForm").onsubmit=function(ev){
         return data;
       })})
       .then(function(data){
+        if(seq!==imgSeq)return;
         if(imgCancelled){done("Cancelado.");return}
         if(data.faulted){done("Erro. Tenta de novo.");return}
         if(data.done){
           var gen=data.generations&&data.generations[0];
           if(!gen||!gen.img){done("Erro. Tenta de novo.");return}
-          var rec={id:id,prompt:prompt,model:model,created:Date.now(),url:gen.img,size:w+"x"+h};
+          var genModel=gen.model||model;
+          var rec={id:id,prompt:prompt,model:genModel,created:Date.now(),url:gen.img,size:w+"x"+h};
           images.push(rec);persist();renderGallery();
           $("result").innerHTML='<img src="'+esc(gen.img)+'" alt="'+esc(prompt)+'">'+
-            '<div class="meta">'+esc(prompt)+"\n"+esc(model)+" · "+esc(rec.size)+" · "+esc(fmtDate(rec.created))+"</div>"+
+            '<div class="meta">'+esc(prompt)+"\n"+esc(genModel)+" · "+esc(rec.size)+" · "+esc(fmtDate(rec.created))+"</div>"+
             '<div class="actions"><a href="'+esc(gen.img)+'" target="_blank" rel="noopener"><button type="button">Abrir</button></a>'+
             '<a href="'+esc(gen.img)+'" download target="_blank" rel="noopener"><button type="button">Baixar</button></a></div>';
-          done("Pronto em "+Math.floor((Date.now()-start)/1000)+"s.");
-          window.scrollTo(0,0);
+          done("Pronto em "+fmtElapsed(Date.now()-start)+".");
+          if(tab==="image")window.scrollTo(0,0);
           return;
         }
+        if(data.is_possible===false){done("Erro. Tenta de novo.");return}
+        /* fila real do status; processing>0 = já gerando, aviso some e
+           volta o normal; wait_time sem posição ainda alimenta a estimativa */
+        if(data.processing>0||data.queue_position===0){imgQueue=null;imgProcessing=true}
+        else if(typeof data.queue_position==="number"||typeof data.wait_time==="number"){
+          imgProcessing=false;
+          imgQueue={pos:typeof data.queue_position==="number"?data.queue_position:0,
+            wait:typeof data.wait_time==="number"?data.wait_time:null};
+        }
         tick();
-        setTimeout(poll,4000);
+        if(seq===imgSeq)imgPollTimer=setTimeout(poll,12000);
       })
-      .catch(function(){done("Erro. Tenta de novo.")});
+      .catch(function(){
+        /* falha passageira de rede não mata a espera longa: próximo ciclo */
+        if(seq===imgSeq&&!imgCancelled)imgPollTimer=setTimeout(poll,12000);
+      });
     }
     poll();
   }).catch(function(){
+    if(seq!==imgSeq)return;
     done("Erro. Tenta de novo.");
   });
 };
